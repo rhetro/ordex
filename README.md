@@ -67,7 +67,7 @@ To demonstrate Ordex's capability in a highly dynamic environment, a continuous 
 * **Performance:** Maintains a stable 100 FPS (capped by display Vsync) on a single Wasm thread.
 * **Memory Profile:** Reuses internal buffers (`clear_and_verify`) to eliminate per-frame heap allocations during the main loop.
 
-▶️ **Live Demo (Play in Browser):** [Non-Linear Network Boids Simulation (Lotka-Volterra Model / Rust + Wasm)](https://rhetro.pages.dev/rust/ordex/)
+▶️ **Live Demo (Play in Browser):** [Non-Linear Network Boids Simulation (Lotka-Volterra Model / Rust + Wasm)](https://rhetro.pages.dev/rust/ordex/boids/)
 
 ## Comparison
 
