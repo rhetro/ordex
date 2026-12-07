@@ -12,9 +12,15 @@ pub type IndexType = u64;
 pub type GenerationType = std::num::NonZeroU64;
 
 /// Sweet spot threshold of `arsort` (L1/L2 cache-bound domain).
-/// Datasets larger than this threshold undergo a single-pass disjoint scatter
-/// into cache-sized buckets before invoking `arsort`.
+/// Datasets larger than this threshold undergo cache-aware disjoint scatter
+/// into cache-sized buckets before invoking `try_arsort`.
+#[cfg(not(miri))]
 const MACRO_PARTITION_THRESHOLD: usize = 20000;
+
+/// Lowered threshold under Miri so macro-partitioning, `MaybeUninit` scatter,
+/// and skewed-bucket repartitioning are actively verified by Miri.
+#[cfg(miri)]
+const MACRO_PARTITION_THRESHOLD: usize = 64;
 
 // =====================================================================
 // 1. Data Structures (Generational Management)
@@ -50,13 +56,14 @@ pub struct OrdexArena<T> {
 }
 
 // =====================================================================
-// 2. Inner Workspace (v0.3.0 Single-Pass Scatter + Arsort Architecture)
+// 2. Inner Workspace (Hierarchical Disjoint Scatter + Zero-Heap Arsort)
 // =====================================================================
 
 struct Workspace {
     buffer: Vec<MaybeUninit<Index>>,
     counts: Vec<usize>,
     offsets: Vec<usize>,
+    pending_ranges: Vec<(usize, usize)>,
 }
 
 impl Workspace {
@@ -65,6 +72,7 @@ impl Workspace {
             buffer: Vec::new(),
             counts: Vec::new(),
             offsets: Vec::new(),
+            pending_ranges: Vec::new(),
         }
     }
 
@@ -80,6 +88,16 @@ impl Workspace {
         self.counts.resize(num_buckets, 0);
         self.offsets.clear();
         self.offsets.resize(num_buckets, 0);
+    }
+}
+
+/// Ensures `VerifiedIndices::ordered` never retains unverified or aliased indices
+/// if `clear_and_verify` unwinds on an aliasing panic.
+struct ClearOnPanic<'a>(&'a mut Vec<Index>);
+
+impl Drop for ClearOnPanic<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -125,75 +143,97 @@ impl VerifiedIndices {
     }
 
     fn partition_and_sort_macro(indices: &mut [Index], ws: &mut Workspace) {
-        let n = indices.len();
+        ws.pending_ranges.clear();
+        ws.pending_ranges.push((0, indices.len()));
 
-        let mut min_key = u64::MAX;
-        let mut max_key = u64::MIN;
-        for idx in indices.iter() {
-            let k = idx.index as u64;
-            if k < min_key {
-                min_key = k;
-            }
-            if k > max_key {
-                max_key = k;
-            }
-        }
-
-        if min_key == max_key {
-            return;
-        }
-
-        let num_buckets = (n / 2048).next_power_of_two().clamp(16, 16384);
-        let bucket_mask = num_buckets - 1;
-
-        let range = max_key - min_key;
-        let multiplier: u128 = ((num_buckets as u128) << 64) / ((range as u128) + 1);
-
-        ws.prepare(n, num_buckets);
-
-        // 1. Single-pass histogram
-        for idx in indices.iter() {
-            let diff = (idx.index as u64 - min_key) as u128;
-            let bucket = (((diff * multiplier) >> 64) as usize) & bucket_mask;
-            ws.counts[bucket] += 1;
-        }
-
-        // 2. Prefix sum
-        let mut sum = 0;
-        for (offset, &count) in ws.offsets.iter_mut().zip(&ws.counts) {
-            *offset = sum;
-            sum += count;
-        }
-
-        // 3. Disjoint single-pass scatter
-        let buf_ptr = ws.buffer.as_mut_ptr();
-        for &idx in indices.iter() {
-            let diff = (idx.index as u64 - min_key) as u128;
-            let bucket = (((diff * multiplier) >> 64) as usize) & bucket_mask;
-            let pos = ws.offsets[bucket];
-            unsafe {
-                buf_ptr.add(pos).write(MaybeUninit::new(idx));
-            }
-            ws.offsets[bucket] = pos + 1;
-        }
-
-        // 4. Local `arsort` per bucket and sequential write-back
-        let mut start = 0;
-        for &count in &ws.counts {
-            if count == 0 {
+        while let Some((range_start, range_end)) = ws.pending_ranges.pop() {
+            let sub = &mut indices[range_start..range_end];
+            let n = sub.len();
+            if n <= 1 {
                 continue;
             }
-            let end = start + count;
-
-            let bucket_slice: &mut [Index] =
-                unsafe { std::slice::from_raw_parts_mut(buf_ptr.add(start) as *mut Index, count) };
-
-            if count > 1 {
-                arsort(bucket_slice);
+            if n <= MACRO_PARTITION_THRESHOLD {
+                arsort(sub);
+                continue;
             }
 
-            indices[start..end].copy_from_slice(bucket_slice);
-            start = end;
+            let mut min_key = u64::MAX;
+            let mut max_key = u64::MIN;
+            for idx in sub.iter() {
+                let k = idx.index as u64;
+                if k < min_key {
+                    min_key = k;
+                }
+                if k > max_key {
+                    max_key = k;
+                }
+            }
+
+            if min_key == max_key {
+                continue;
+            }
+
+            let num_buckets = (n / 2048).next_power_of_two().clamp(16, 16384);
+            let bucket_mask = num_buckets - 1;
+
+            let range = max_key - min_key;
+            let multiplier: u128 = ((num_buckets as u128) << 64) / ((range as u128) + 1);
+
+            ws.prepare(n, num_buckets);
+
+            // 1. Single-pass histogram
+            for idx in sub.iter() {
+                let diff = (idx.index as u64 - min_key) as u128;
+                let bucket = (((diff * multiplier) >> 64) as usize) & bucket_mask;
+                ws.counts[bucket] += 1;
+            }
+
+            // 2. Prefix sum
+            let mut sum = 0;
+            for (offset, &count) in ws.offsets.iter_mut().zip(&ws.counts) {
+                *offset = sum;
+                sum += count;
+            }
+
+            // 3. Disjoint single-pass scatter
+            let buf_ptr = ws.buffer.as_mut_ptr();
+            for &idx in sub.iter() {
+                let diff = (idx.index as u64 - min_key) as u128;
+                let bucket = (((diff * multiplier) >> 64) as usize) & bucket_mask;
+                let pos = ws.offsets[bucket];
+                unsafe {
+                    buf_ptr.add(pos).write(MaybeUninit::new(idx));
+                }
+                ws.offsets[bucket] = pos + 1;
+            }
+
+            // 4. Local `try_arsort` per bucket and sequential write-back
+            let mut start = 0;
+            for &count in &ws.counts {
+                if count == 0 {
+                    continue;
+                }
+                let end = start + count;
+
+                let bucket_slice: &mut [Index] = unsafe {
+                    std::slice::from_raw_parts_mut(buf_ptr.add(start) as *mut Index, count)
+                };
+
+                let needs_repartition = if count > MACRO_PARTITION_THRESHOLD {
+                    true
+                } else if count > 1 {
+                    try_arsort(bucket_slice).is_err()
+                } else {
+                    false
+                };
+
+                sub[start..end].copy_from_slice(bucket_slice);
+                if needs_repartition {
+                    ws.pending_ranges
+                        .push((range_start + start, range_start + end));
+                }
+                start = end;
+            }
         }
     }
 
@@ -204,8 +244,10 @@ impl VerifiedIndices {
             return;
         }
 
-        self.ordered.extend_from_slice(new_targets);
-        Self::build_from_indices(&mut self.ordered, &mut self.ws);
+        let guard = ClearOnPanic(&mut self.ordered);
+        guard.0.extend_from_slice(new_targets);
+        Self::build_from_indices(guard.0, &mut self.ws);
+        std::mem::forget(guard);
     }
 
     pub fn as_slice(&self) -> &[Index] {
@@ -234,7 +276,7 @@ impl<'a, T: 'a> Iterator for OrdexIter<'a, T> {
         let idx = self.ordered[self.pos];
         self.pos += 1;
 
-        let i = usize::try_from(idx.index).unwrap();
+        let i = unsafe { usize::try_from(idx.index).unwrap_unchecked() };
         unsafe {
             match &mut *self.arena_ptr.add(i) {
                 Entry::Occupied { value, .. } => Some(value),
@@ -279,20 +321,10 @@ impl<T> OrdexArena<T> {
                         generation,
                     } => {
                         self.free_head = next_free;
-                        let next_val = generation.get().wrapping_add(1);
-                        let next_gen = if next_val == 0 {
-                            Self::START_GENERATION
-                        } else {
-                            GenerationType::new(next_val).unwrap()
-                        };
-
-                        self.data[idx] = Entry::Occupied {
-                            generation: next_gen,
-                            value,
-                        };
+                        self.data[idx] = Entry::Occupied { generation, value };
                         Index {
                             index: free_idx,
-                            generation: next_gen,
+                            generation,
                         }
                     }
                     _ => unreachable!("Free list is corrupted"),
@@ -397,21 +429,29 @@ impl<T> OrdexArena<T> {
     where
         F: FnOnce(OrdexIter<'_, T>) -> R,
     {
-        for idx in &verified.ordered {
-            let i = usize::try_from(idx.index)
+        if let Some(max_idx) = verified.ordered.last() {
+            let max_usize = usize::try_from(max_idx.index)
                 .expect("Index is too large for the target architecture memory size");
-            match self.data.get(i) {
-                Some(Entry::Occupied { generation, .. }) => {
+            assert!(
+                max_usize < self.data.len(),
+                "Index out of bounds: index {} is out of arena capacity.",
+                max_usize
+            );
+        }
+
+        for idx in &verified.ordered {
+            let i = unsafe { usize::try_from(idx.index).unwrap_unchecked() };
+            match unsafe { self.data.get_unchecked(i) } {
+                Entry::Occupied { generation, .. } => {
                     assert_eq!(
                         *generation, idx.generation,
                         "Generation mismatch at index {}: element has been removed or replaced.",
                         i
                     );
                 }
-                Some(Entry::Free { .. }) => {
+                Entry::Free { .. } => {
                     panic!("Dangling pointer: Entry at index {} is already freed.", i)
                 }
-                None => panic!("Index out of bounds: index {} is out of arena capacity.", i),
             }
         }
 

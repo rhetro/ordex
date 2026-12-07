@@ -203,3 +203,118 @@ fn miri_macro_partition_all_identical_aliasing_panics() {
     let duplicated = vec![h0; dup_len];
     let _ = VerifiedIndices::new(duplicated);
 }
+
+/// 6. Verification of iterative bucket repartitioning under extreme key skew
+#[test]
+fn miri_macro_partition_repartition_on_extreme_skew() {
+    let (total_items, dense_len) = if cfg!(miri) {
+        (2_000, 100)
+    } else {
+        (450_000, 25_000)
+    };
+
+    let mut arena = OrdexArena::new();
+    let handles: Vec<_> = (0..total_items).map(|i| arena.insert(i as u64)).collect();
+
+    // All `dense_len` elements fall into bucket 0 on Pass 1, forcing repartitioning
+    let mut targets: Vec<_> = handles[..dense_len].iter().copied().rev().collect();
+    targets.push(handles[total_items - 1]);
+
+    let verified = VerifiedIndices::new(targets);
+    let slice = verified.as_slice();
+    assert_eq!(slice.len(), dense_len + 1);
+    for (expected_idx, item) in slice[..dense_len].iter().enumerate() {
+        assert_eq!(item.index as usize, expected_idx);
+    }
+    assert_eq!(slice[dense_len].index as usize, total_items - 1);
+
+    let mut visited = 0;
+    arena.ordex(&verified, |iter| {
+        for val in iter {
+            *val += 1;
+            visited += 1;
+        }
+    });
+    assert_eq!(visited, dense_len + 1);
+    assert_eq!(*arena.get(handles[0]).unwrap(), 1);
+    assert_eq!(
+        *arena.get(handles[total_items - 1]).unwrap(),
+        total_items as u64
+    );
+}
+
+/// 7. Panic-safety verification: catching an aliasing panic in `clear_and_verify` leaves `VerifiedIndices` empty
+#[test]
+fn miri_clear_and_verify_panic_safety_on_aliasing() {
+    let mut arena = OrdexArena::new();
+    let h0 = arena.insert(10u64);
+    let h1 = arena.insert(20u64);
+
+    let mut verified = VerifiedIndices::new(vec![h0, h1]);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        verified.clear_and_verify(&[h0, h1, h0]);
+    }));
+    assert!(res.is_err());
+    assert!(verified.as_slice().is_empty());
+
+    arena.ordex(&verified, |mut iter| {
+        assert!(iter.next().is_none());
+    });
+}
+
+/// 8. `large-indices` specific verification: 16-byte NPO layout, full 64-bit range
+///    (`0..=u64::MAX`) macro-partitioning + repartitioning, and safe bounds rejection.
+#[cfg(feature = "large-indices")]
+#[test]
+fn miri_large_indices_u64_range_and_bounds() {
+    use std::mem::{align_of, size_of};
+    use std::num::NonZeroU64;
+
+    assert_eq!(size_of::<Index>(), 16);
+    assert_eq!(size_of::<Option<Index>>(), 16);
+    assert!(align_of::<Index>() <= 8);
+
+    // Full 64-bit key span (0 .. u32::MAX+k .. u64::MAX) forces Pass-1 skew + repartitioning
+    // under Miri (`MACRO_PARTITION_THRESHOLD = 64`) and exercises `u128` fixed-point scaling.
+    let gen = NonZeroU64::new(u64::MAX).unwrap();
+    let mut raw = Vec::with_capacity(100);
+    raw.push(Index {
+        index: u64::MAX,
+        generation: gen,
+    });
+    raw.push(Index {
+        index: 0,
+        generation: gen,
+    });
+    for i in 1..99u64 {
+        raw.push(Index {
+            index: (u32::MAX as u64) + (i * 1_000_000_007),
+            generation: gen,
+        });
+    }
+    raw.reverse();
+
+    let verified = VerifiedIndices::new(raw);
+    let slice = verified.as_slice();
+    assert_eq!(slice.len(), 100);
+    assert_eq!(slice[0].index, 0);
+    assert_eq!(slice[99].index, u64::MAX);
+    assert!(slice.windows(2).all(|w| w[0].index < w[1].index));
+
+    // Safe probing APIs must return None without overflow/UB on >u32::MAX indices
+    let mut arena = OrdexArena::new();
+    let _ = arena.insert(123u64);
+    let huge_idx = Index {
+        index: (u32::MAX as u64) + 1,
+        generation: gen,
+    };
+    assert_eq!(arena.get(huge_idx), None);
+    assert_eq!(arena.get_mut(huge_idx), None);
+    assert_eq!(arena.remove(huge_idx), None);
+
+    // `ordex()` must fail-fast with a clean bounds panic on `u64::MAX`
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        arena.ordex(&verified, |_| {});
+    }));
+    assert!(res.is_err());
+}
